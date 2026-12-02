@@ -39,6 +39,8 @@ pub struct Thread {
     pub id: String,
     pub anchor: Anchor,
     pub messages: Vec<Message>,
+    #[serde(default)]
+    pub seen: usize,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -270,6 +272,7 @@ impl Session {
                 from: from.to_string(),
                 body,
             }],
+            seen: (from == AGENT) as usize,
         });
         Ok(())
     }
@@ -290,6 +293,9 @@ impl Session {
             from: from.to_string(),
             body,
         });
+        if from == AGENT {
+            t.seen = t.messages.len();
+        }
         Ok(())
     }
 
@@ -303,6 +309,7 @@ impl Session {
             .filter(|m| m.from == USER)
             .context("the agent has replied")?;
         m.body = body;
+        t.seen = t.seen.min(t.messages.len() - 1);
         Ok(())
     }
 
@@ -313,6 +320,7 @@ impl Session {
         let t = &mut self.threads[idx];
         if t.messages.len() > 1 {
             t.messages.pop();
+            t.seen = t.seen.min(t.messages.len() - 1);
         } else {
             self.threads.remove(idx);
         }
@@ -423,6 +431,14 @@ impl Session {
 impl Thread {
     pub fn waiting_on_agent(&self) -> bool {
         self.messages.last().is_some_and(|m| m.from == USER)
+    }
+
+    pub fn queued(&self) -> bool {
+        self.waiting_on_agent() && self.seen < self.messages.len()
+    }
+
+    pub fn joined(&self) -> bool {
+        self.messages.iter().any(|m| m.from == USER)
     }
 
     pub fn discussed(&self) -> bool {
@@ -666,6 +682,7 @@ mod tests {
                     body: String::new(),
                 })
                 .collect(),
+            seen: 0,
         };
         assert!(!thread(&["user", "user"]).discussed());
         assert!(thread(&["user", "agent"]).discussed());
@@ -817,6 +834,24 @@ mod tests {
         };
         assert_eq!(at(file, &views), "c2 c2");
         assert_eq!(at(lines("c1", 3), &views[..1]), "c1 3 c1");
+    }
+
+    #[test]
+    fn seen_queues_what_the_agent_has_not_read() {
+        let mut s = Session::new("1".into(), "r".into(), "b".into(), "e".into(), "t".into());
+        let mut repo = Diffs(Vec::new());
+        s.comment(Anchor::Session, USER, "q".into(), &mut repo)
+            .unwrap();
+        assert!(s.threads[0].queued());
+        s.threads[0].seen = 1;
+        assert!(!s.threads[0].queued());
+        s.reply("t1", AGENT, "a".into()).unwrap();
+        assert_eq!(s.threads[0].seen, 2);
+        s.delete("t1");
+        assert!(s.threads[0].queued());
+        s.threads[0].seen = 1;
+        s.edit("t1", "q2".into()).unwrap();
+        assert!(s.threads[0].queued());
     }
 
     #[test]

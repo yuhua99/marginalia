@@ -1,10 +1,12 @@
 use ratatui::Frame;
 use ratatui::crossterm::event::KeyEvent;
 use ratatui::layout::{Position, Rect};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::app::Ctx;
+use crate::repo::short;
 use crate::review::View;
 use crate::session::Anchor;
 use crate::ui::commit_row::{Columns, mark};
@@ -12,9 +14,18 @@ use crate::ui::query::Query;
 use crate::ui::scroll::Scroll;
 use crate::ui::{Mark, boxed, check, checked_bar, row_at, status_style};
 
+#[derive(Default, PartialEq)]
+enum Kind {
+    #[default]
+    Commits,
+    Files,
+    Threads,
+}
+
 #[derive(Default)]
 pub struct Sidebar {
-    files: bool,
+    kind: Kind,
+    pin: Option<String>,
     scroll: Scroll,
     checked: Option<Option<(usize, usize)>>,
     anchor: Option<usize>,
@@ -26,6 +37,7 @@ pub struct Sidebar {
 pub enum Entry {
     View(usize),
     File(usize),
+    Thread(usize),
     Other,
 }
 
@@ -39,7 +51,7 @@ impl Entry {
                 View::Uncommitted(_) => Anchor::Session,
             }),
             Entry::File(file) => Some(ctx.review.doc.file_anchor(file)),
-            Entry::Other => None,
+            Entry::Thread(_) | Entry::Other => None,
         }
     }
 }
@@ -49,21 +61,33 @@ struct Item {
     checked: Option<bool>,
     indent: usize,
     text: String,
+    style: Style,
 }
 
 impl Sidebar {
     pub fn files() -> Sidebar {
         Sidebar {
-            files: true,
+            kind: Kind::Files,
             ..Sidebar::default()
         }
     }
 
+    pub fn threads() -> Sidebar {
+        Sidebar {
+            kind: Kind::Threads,
+            ..Sidebar::default()
+        }
+    }
+
+    pub fn len(&self, ctx: &Ctx) -> usize {
+        self.items(ctx).len()
+    }
+
     fn items(&self, ctx: &Ctx) -> Vec<Item> {
-        if self.files {
-            files(ctx, &self.filter.text)
-        } else {
-            views(ctx, self.checked)
+        match self.kind {
+            Kind::Commits => views(ctx, self.checked),
+            Kind::Files => files(ctx, &self.filter.text),
+            Kind::Threads => threads(ctx),
         }
     }
 
@@ -94,6 +118,7 @@ impl Sidebar {
         let row = self.row_at(area, y);
         if let Some(row) = row {
             self.scroll.go(row);
+            self.pin = None;
         }
         row.is_some()
     }
@@ -148,9 +173,10 @@ impl Sidebar {
     pub fn act(&mut self, action: &str, ctx: &Ctx) {
         let len = self.items(ctx).len();
         self.scroll.act(action, len);
+        self.pin = None;
         match action {
-            "filter" if self.files => self.filter.typing = true,
-            "cancel" if self.files => {
+            "filter" if self.kind == Kind::Files => self.filter.typing = true,
+            "cancel" if self.kind == Kind::Files => {
                 self.filter = Query::default();
                 self.scroll.go(0);
             }
@@ -175,6 +201,25 @@ impl Sidebar {
     ) {
         let items = self.items(ctx);
         self.len = items.len();
+        if self.kind == Kind::Threads {
+            let threads = &ctx.review.session().threads;
+            let id = |e: Entry| match e {
+                Entry::Thread(i) => Some(threads[i].id.as_str()),
+                _ => None,
+            };
+            if let Some(row) = self
+                .pin
+                .as_deref()
+                .and_then(|pin| items.iter().position(|i| id(i.entry) == Some(pin)))
+                && row != self.scroll.cursor()
+            {
+                self.scroll.go(row);
+            }
+            self.pin = items
+                .get(self.scroll.cursor())
+                .and_then(|i| id(i.entry))
+                .map(String::from);
+        }
         let height = area.height.saturating_sub(2) as usize;
         self.scroll.place(height, items.len(), |_| 1, false);
         let (top, cursor) = (self.scroll.top().0, self.scroll.cursor());
@@ -193,7 +238,7 @@ impl Sidebar {
             .take(height)
             .enumerate()
             .map(|(row, item)| {
-                if (!self.files && item.checked == Some(true))
+                if (self.kind == Kind::Commits && item.checked == Some(true))
                     || matches!(item.entry, Entry::File(file) if Some(file) == current)
                 {
                     checked_rows.push(row);
@@ -219,11 +264,15 @@ impl Sidebar {
                     return Line::from(spans);
                 }
                 let hover = on.hover && !matches!(item.entry, Entry::Other);
-                spans.push(Mark { hover, ..on }.lit(Span::raw(item.text.clone())));
+                spans.push(Mark { hover, ..on }.lit(Span::styled(item.text.clone(), item.style)));
                 Line::from(spans)
             })
             .collect();
-        let name = if self.files { " Files " } else { " Commits " };
+        let name = match self.kind {
+            Kind::Commits => " Commits ",
+            Kind::Files => " Files ",
+            Kind::Threads => " Threads ",
+        };
         let title = name.to_string() + &self.filter.title();
         let block = boxed(title, focused, ctx.look.theme);
         let inner = block.inner(area);
@@ -255,10 +304,72 @@ fn views(ctx: &Ctx, checked: Option<Option<(usize, usize)>>) -> Vec<Item> {
                 checked: Some(on),
                 indent: 0,
                 text,
+                style: Style::new(),
             }
         })
         .rev()
         .collect()
+}
+
+fn threads(ctx: &Ctx) -> Vec<Item> {
+    let threads = &ctx.review.session().threads;
+    let unread = ctx.review.unread();
+    let theme = ctx.look.theme;
+    let groups: [(&str, _, Vec<usize>); 3] = [
+        (
+            "Queued",
+            theme.yellow,
+            (0..threads.len())
+                .filter(|&i| threads[i].queued())
+                .collect(),
+        ),
+        (
+            "Working",
+            theme.blue,
+            (0..threads.len())
+                .filter(|&i| threads[i].waiting_on_agent() && !threads[i].queued())
+                .collect(),
+        ),
+        (
+            "Unread",
+            theme.green,
+            (0..threads.len())
+                .filter(|&i| unread.contains(&threads[i].id))
+                .collect(),
+        ),
+    ];
+    let mut items = Vec::new();
+    for (name, color, idx) in groups {
+        let style = Style::new().fg(color);
+        if idx.is_empty() {
+            continue;
+        }
+        items.push(Item {
+            entry: Entry::Other,
+            checked: None,
+            indent: 0,
+            text: format!("{name} ({})", idx.len()),
+            style,
+        });
+        for i in idx {
+            let t = &threads[i];
+            let place = match &t.anchor {
+                Anchor::Lines { file, .. } | Anchor::File { file, .. } => {
+                    file.rsplit('/').next().unwrap_or(file).to_string()
+                }
+                Anchor::Commit { commit } => format!("commit {}", short(commit)),
+                Anchor::Session => "session".to_string(),
+            };
+            items.push(Item {
+                entry: Entry::Thread(i),
+                checked: None,
+                indent: 2,
+                text: format!("{} {place}", t.id),
+                style,
+            });
+        }
+    }
+    items
 }
 
 fn files(ctx: &Ctx, filter: &str) -> Vec<Item> {
@@ -278,6 +389,7 @@ fn files(ctx: &Ctx, filter: &str) -> Vec<Item> {
                 checked: None,
                 indent: 2 * depth,
                 text: format!("{dir}/"),
+                style: Style::new(),
             });
         }
         items.push(Item {
@@ -285,6 +397,7 @@ fn files(ctx: &Ctx, filter: &str) -> Vec<Item> {
             checked: Some(ctx.review.doc.collapsed(file)),
             indent: 2 * dirs.len(),
             text: name.to_string(),
+            style: Style::new(),
         });
         prev = dirs;
     }

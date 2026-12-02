@@ -813,6 +813,7 @@ mod tests {
                 from: "user".into(),
                 body: "?".into(),
             }],
+            seen: 0,
         }
     }
 

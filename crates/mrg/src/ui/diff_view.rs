@@ -61,7 +61,7 @@ impl DiffView {
         mark.min(cursor)..=mark.max(cursor)
     }
 
-    fn thread_at_cursor(&self, ctx: &Ctx) -> Option<usize> {
+    pub fn thread_at_cursor(&self, ctx: &Ctx) -> Option<usize> {
         match ctx.review.doc.window(self.scroll.cursor(), 1).first() {
             Some(Row::Thread { idx }) => Some(*idx),
             _ => None,
@@ -98,6 +98,19 @@ impl DiffView {
         if let Some((row, _)) = &mut self.draft {
             *row = map(*row);
         }
+    }
+
+    pub fn next_unread(&mut self, ctx: &Ctx) -> bool {
+        let (unread, threads) = (ctx.review.unread(), &ctx.review.session().threads);
+        let hit = |idx: usize| unread.contains(&threads[idx].id);
+        let doc = &ctx.review.doc;
+        let row = doc
+            .next_thread(self.scroll.cursor(), true, hit)
+            .or_else(|| doc.next_thread(0, true, hit));
+        if let Some(row) = row {
+            self.scroll.center(row);
+        }
+        row.is_some()
     }
 
     pub fn search_title(&mut self, ctx: &Ctx) -> String {
@@ -700,10 +713,7 @@ fn thread_lines(
         Some(p) if inline => p.inline(),
         _ => ctx.review.session().location(&t.anchor),
     };
-    let mut header = format!("{}  {place}", t.id);
-    if t.waiting_on_agent() {
-        header.push_str("  waiting on agent");
-    }
+    let header = format!("{}  {place}", t.id);
     let header_style = Style::new().add_modifier(Modifier::BOLD);
     let mut header = vec![mark.lit(Span::styled(header, header_style))];
     let links = file_view::thread_links(t, &ctx.files).len();

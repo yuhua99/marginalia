@@ -1,12 +1,11 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
 use ratatui::crossterm::event::{self, Event, KeyEvent, KeyEventKind, MouseButton, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::{DefaultTerminal, Frame};
-use unicode_width::UnicodeWidthStr;
 
 use crate::highlight::Highlighter;
 use crate::repo::Repo;
@@ -28,11 +27,7 @@ pub struct Ctx {
     watch: Watch,
     _open: Option<Open>,
     stale: bool,
-    toast: Vec<String>,
-    toast_at: Instant,
 }
-
-const TOAST: Duration = Duration::from_secs(3);
 
 pub struct Look {
     pub theme: &'static Theme,
@@ -69,41 +64,7 @@ impl Ctx {
             watch,
             _open: open,
             stale: false,
-            toast: Vec::new(),
-            toast_at: Instant::now(),
         })
-    }
-
-    fn notify(&mut self, tip: &str) {
-        let mut news: Vec<String> = self
-            .review
-            .take_replied()
-            .into_iter()
-            .map(|id| format!("{id} agent replied"))
-            .collect();
-        if self.review.session().tip != tip {
-            news.push("range changed: reopen the session to see it".to_string());
-        }
-        if news.is_empty() {
-            return;
-        }
-        if self.toast_at.elapsed() >= TOAST {
-            self.toast.clear();
-        }
-        for n in news {
-            if !self.toast.contains(&n) {
-                self.toast.push(n);
-            }
-        }
-        self.toast_at = Instant::now();
-    }
-
-    fn toast_due(&mut self) -> bool {
-        let due = !self.toast.is_empty() && self.toast_at.elapsed() >= TOAST;
-        if due {
-            self.toast.clear();
-        }
-        due
     }
 }
 
@@ -137,6 +98,7 @@ pub trait Component<C = Ctx> {
         None
     }
     fn moved(&mut self, _moves: &[usize]) {}
+    fn sync(&mut self, _ctx: &mut C) {}
 }
 
 pub struct Layers<C> {
@@ -183,6 +145,12 @@ impl<C: AsRef<Look>> Layers<C> {
     pub fn moved(&mut self, moves: &[usize]) {
         for layer in &mut self.layers {
             layer.moved(moves);
+        }
+    }
+
+    pub fn sync(&mut self, ctx: &mut C) {
+        for layer in &mut self.layers {
+            layer.sync(ctx);
         }
     }
 
@@ -272,23 +240,21 @@ pub fn run(terminal: &mut DefaultTerminal, ctx: &mut Ctx) -> Result<()> {
     let mut layers = Layers::new(Review::new());
     loop {
         if std::mem::take(&mut ctx.stale) {
-            let tip = ctx.review.session().tip.clone();
             ctx.review.reload()?;
-            ctx.notify(&tip);
         }
         if let Some(moves) = ctx.review.take_moves() {
             layers.moved(&moves);
         }
+        layers.sync(ctx);
         ctx.highlighter.receive();
         terminal.draw(|f| {
             layers.render(f, ctx);
-            toast(f, ctx);
         })?;
         ctx.highlighter.flush(&mut ctx.review.repo);
         let quit = layers.wait(ctx, |ctx| {
             loop {
                 ctx.stale |= ctx.watch.changed();
-                if ctx.highlighter.receive() | ctx.stale | ctx.toast_due() {
+                if ctx.highlighter.receive() | ctx.stale {
                     return Ok(None);
                 }
                 let tick = if ctx.highlighter.busy() { 30 } else { 200 };
@@ -301,27 +267,4 @@ pub fn run(terminal: &mut DefaultTerminal, ctx: &mut Ctx) -> Result<()> {
             return Ok(());
         }
     }
-}
-
-fn toast(f: &mut Frame, ctx: &Ctx) {
-    if ctx.toast.is_empty() {
-        return;
-    }
-    let area = f.area();
-    let width = ctx.toast.iter().map(|t| t.width()).max().unwrap_or(0) as u16 + 4;
-    let height = (ctx.toast.len() as u16 + 2).min(area.height);
-    let rect = Rect {
-        x: area.right().saturating_sub(width + 1),
-        y: area.bottom().saturating_sub(height + 1),
-        width: width.min(area.width),
-        height,
-    };
-    let theme = ctx.look.theme;
-    ui::clear(f, rect, theme);
-    let lines: Vec<String> = ctx.toast.iter().map(|t| format!(" {t}")).collect();
-    f.render_widget(
-        Paragraph::new(lines.join("\n"))
-            .block(Block::bordered().border_style(Style::new().fg(theme.accent))),
-        rect,
-    );
 }

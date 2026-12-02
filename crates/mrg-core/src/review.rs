@@ -9,7 +9,7 @@ use crate::store::Store;
 
 pub struct Review {
     session: Session,
-    replied: Vec<String>,
+    unread: Vec<String>,
     moves: Option<Vec<usize>>,
     pub repo: Repo,
     pub store: Store,
@@ -69,7 +69,7 @@ impl Review {
         let (doc, span) = load(&mut repo, &session, &views, Shown::All)?;
         Ok(Review {
             session,
-            replied: Vec::new(),
+            unread: Vec::new(),
             moves: None,
             repo,
             store,
@@ -135,8 +135,13 @@ impl Review {
         self.refresh(fresh)
     }
 
-    pub fn take_replied(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.replied)
+    pub fn unread(&self) -> &[String] {
+        &self.unread
+    }
+
+    pub fn read(&mut self, idx: usize) {
+        let id = &self.session.threads[idx].id;
+        self.unread.retain(|u| u != id);
     }
 
     pub fn take_moves(&mut self) -> Option<Vec<usize>> {
@@ -162,12 +167,19 @@ impl Review {
                 .iter()
                 .find(|o| o.id == t.id)
                 .map_or(0, |o| o.messages.len());
-            if t.messages.iter().skip(seen).any(|m| m.from != "user")
-                && !self.replied.contains(&t.id)
+            if t.joined()
+                && t.messages.iter().skip(seen).any(|m| m.from != "user")
+                && !self.unread.contains(&t.id)
             {
-                self.replied.push(t.id.clone());
+                self.unread.push(t.id.clone());
             }
         }
+        self.unread.retain(|id| {
+            fresh
+                .threads
+                .iter()
+                .any(|t| t.id == *id && !t.waiting_on_agent())
+        });
         let old = row_keys(&self.doc, &self.session);
         self.session = fresh;
         set_threads(&mut self.repo, &self.session, &self.span, &mut self.doc)?;

@@ -61,7 +61,7 @@ enum Cmd {
         #[arg(short, long)]
         session: String,
     },
-    /// Block until threads wait on the agent, then print them as `show --only waiting` does, or until no TUI has the session open
+    /// Block until a thread has a message the agent has not seen, then print every thread waiting on the agent as `show --only waiting` does and mark them seen, or until no TUI has the session open
     Wait {
         #[arg(short, long)]
         session: String,
@@ -145,9 +145,14 @@ fn main() -> Result<()> {
             let watch = store.watch(&id)?;
             loop {
                 let open = store.is_open(&id)?;
-                let mut session = store.load(&id)?;
-                session.threads.retain(|t| t.waiting_on_agent());
-                if !session.threads.is_empty() {
+                if store.load(&id)?.threads.iter().any(|t| t.queued()) {
+                    let (mut session, _) = store.update(&id, |s| {
+                        for t in s.threads.iter_mut().filter(|t| t.waiting_on_agent()) {
+                            t.seen = t.messages.len();
+                        }
+                        Ok(())
+                    })?;
+                    session.threads.retain(|t| t.waiting_on_agent());
                     println!("{}", serde_json::to_string_pretty(&session.view()?)?);
                     return Ok(());
                 }

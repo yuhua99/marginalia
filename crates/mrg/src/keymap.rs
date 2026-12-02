@@ -77,6 +77,7 @@ const CONTEXTS: &[(&str, &[(&str, &str)])] = &[
             ("Right", "next_file"),
             ("Tab", "next_focus"),
             ("S-Tab", "prev_focus"),
+            ("u", "next_unread"),
         ],
     ),
     ("file", &[]),

@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 
 use crate::app::{Component, Ctx, Mouse, Outcome};
 use crate::keymap::{Feed, Keymap};
-use crate::review::Shown;
+use crate::review::{Shown, View};
 use crate::session::Anchor;
 use crate::ui::confirm::Confirm;
 use crate::ui::diff_view::DiffView;
@@ -35,12 +35,16 @@ const HELP: &[help::Entry] = &[
         "next / previous thread more than one author wrote in",
     ),
     (
+        &["next_unread"],
+        "next thread with an agent reply you have not seen",
+    ),
+    (
         &["prev_file", "next_file"],
         "previous / next file in the diff",
     ),
     (
         &["next_focus", "prev_focus"],
-        "cycle focus: commits, files, diff",
+        "cycle focus: commits, files, threads, diff",
     ),
     (
         &["open"],
@@ -84,16 +88,18 @@ const HINTS: &[help::Entry] = &[
 pub struct Review {
     commits: Sidebar,
     files: Sidebar,
+    threads: Sidebar,
     diff: DiffView,
     focus: usize,
     keymap: Keymap,
     hints: String,
-    panes: [Rect; 3],
+    panes: [Rect; 4],
 }
 
 const COMMITS: usize = 0;
 const FILES: usize = 1;
-const DIFF: usize = 2;
+const THREADS: usize = 2;
+const DIFF: usize = 3;
 
 impl Review {
     pub fn new() -> Review {
@@ -101,12 +107,49 @@ impl Review {
         Review {
             commits: Sidebar::default(),
             files: Sidebar::files(),
+            threads: Sidebar::threads(),
             diff: DiffView::default(),
             focus: DIFF,
             hints: help::hints(HINTS, &keymap),
             keymap,
-            panes: [Rect::default(); 3],
+            panes: [Rect::default(); 4],
         }
+    }
+
+    fn cycle(&self, step: usize, ctx: &Ctx) -> usize {
+        let mut focus = (self.focus + step) % 4;
+        if focus == THREADS && self.threads.len(ctx) == 0 {
+            focus = (focus + step) % 4;
+        }
+        focus
+    }
+
+    fn open_thread(&mut self, idx: usize, ctx: &mut Ctx) -> Result<()> {
+        let anchor = &ctx.review.session().threads[idx].anchor;
+        let own = anchor.commit().and_then(|sha| {
+            ctx.review
+                .views()
+                .iter()
+                .position(|v| matches!(v, View::Commit(c) if c.sha == *sha))
+        });
+        let all = (0, ctx.review.views().len().saturating_sub(1));
+        let runs = match anchor {
+            Anchor::Commit { .. } => vec![own.map(|v| (v, v))],
+            _ => vec![Some(all), own.map(|v| (v, v))],
+        };
+        let mut row = thread_row(idx, ctx);
+        for run in runs.into_iter().flatten() {
+            if row.is_some() {
+                break;
+            }
+            self.show(run, ctx)?;
+            row = thread_row(idx, ctx);
+        }
+        if let Some(row) = row {
+            self.diff.jump(row);
+            self.focus = DIFF;
+        }
+        Ok(())
     }
 
     fn refocus(&mut self, focus: usize, ctx: &Ctx) {
@@ -135,8 +178,23 @@ impl Panes<Ctx> for Review {
     fn act(&mut self, action: &str, ctx: &mut Ctx) -> Result<Outcome> {
         let focus = self.focus;
         match action {
-            "next_focus" => self.focus = (self.focus + 1) % 3,
-            "prev_focus" => self.focus = (self.focus + 2) % 3,
+            "next_focus" => self.focus = self.cycle(1, ctx),
+            "prev_focus" => self.focus = self.cycle(3, ctx),
+            "next_unread" => {
+                self.focus = DIFF;
+                if !self.diff.next_unread(ctx) {
+                    let unread = ctx.review.unread();
+                    let first = ctx
+                        .review
+                        .session()
+                        .threads
+                        .iter()
+                        .position(|t| unread.contains(&t.id));
+                    if let Some(idx) = first {
+                        self.open_thread(idx, ctx)?;
+                    }
+                }
+            }
             "help" => return Ok(Outcome::Push(Box::new(Help::new(HELP, &self.keymap)))),
             "settings" => {
                 return Ok(Outcome::Push(Box::new(SettingsPopup::new(&ctx.look))));
@@ -161,10 +219,10 @@ impl Panes<Ctx> for Review {
                 return Ok(Outcome::Quit);
             }
             _ if self.focus != DIFF => {
-                let list = if self.focus == FILES {
-                    &mut self.files
-                } else {
-                    &mut self.commits
+                let list = match self.focus {
+                    FILES => &mut self.files,
+                    THREADS => &mut self.threads,
+                    _ => &mut self.commits,
                 };
                 list.settle();
                 match (action, list.entry(ctx)) {
@@ -177,6 +235,7 @@ impl Panes<Ctx> for Review {
                         self.diff.jump(ctx.review.doc.file_row(file));
                         self.focus = DIFF;
                     }
+                    ("open", Entry::Thread(idx)) => self.open_thread(idx, ctx)?,
                     ("comment", entry) => {
                         if let Some(anchor) = entry.anchor(ctx) {
                             let row = match (entry, &anchor) {
@@ -214,6 +273,7 @@ impl Panes<Ctx> for Review {
         match self.focus {
             COMMITS => self.commits.wheel(down),
             FILES => self.files.wheel(down),
+            THREADS => self.threads.wheel(down),
             _ => self.diff.wheel(down),
         }
     }
@@ -226,6 +286,7 @@ impl Panes<Ctx> for Review {
         match pane {
             COMMITS => self.commits.press(self.panes[COMMITS], y, ctx),
             FILES if self.files.click(self.panes[FILES], y) => return self.act("open", ctx),
+            THREADS if self.threads.click(self.panes[THREADS], y) => return self.act("open", ctx),
             DIFF => self.diff.press(y),
             _ => {}
         }
@@ -273,6 +334,7 @@ impl Component for Review {
         let row = match pane {
             COMMITS => self.commits.row_at(self.panes[COMMITS], at.y),
             FILES => self.files.row_at(self.panes[FILES], at.y),
+            THREADS => self.threads.row_at(self.panes[THREADS], at.y),
             _ if self.panes[DIFF].inner(Margin::new(1, 1)).contains(at) => self.diff.row_at(at.y),
             _ => None,
         }?;
@@ -291,7 +353,17 @@ impl Component for Review {
             Layout::vertical([Constraint::Length(rows + 2), Constraint::Fill(1)]).areas(area);
         let [left, right] =
             Layout::horizontal([Constraint::Length(32), Constraint::Fill(1)]).areas(bottom);
-        self.panes = [top, left, right];
+        let threads = match self.threads.len(ctx) {
+            0 => 0,
+            n => (n as u16 + 2).min(left.height / 2),
+        };
+        let [left, list] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(threads)]).areas(left);
+        self.panes = [top, left, list, right];
+        if threads > 0 {
+            self.threads
+                .render(f, list, ctx, self.focus == THREADS, pointer, None);
+        }
         self.commits
             .render(f, top, ctx, self.focus == COMMITS, pointer, None);
         self.diff
@@ -322,6 +394,28 @@ impl Component for Review {
     fn moved(&mut self, moves: &[usize]) {
         self.diff.moved(moves);
     }
+
+    fn sync(&mut self, ctx: &mut Ctx) {
+        if let Some(idx) = self.diff.thread_at_cursor(ctx) {
+            ctx.review.read(idx);
+        }
+        if self.focus == THREADS && self.threads.len(ctx) == 0 {
+            self.focus = DIFF;
+        }
+    }
+}
+
+fn thread_row(idx: usize, ctx: &mut Ctx) -> Option<usize> {
+    let file = ctx
+        .review
+        .doc
+        .file_of(&ctx.review.session().threads[idx].anchor);
+    if let Some(file) = file
+        && ctx.review.doc.collapsed(file)
+    {
+        ctx.review.doc.expand_file(file);
+    }
+    ctx.review.doc.next_thread(0, true, |i| i == idx)
 }
 
 fn header(ctx: &Ctx, file: Option<usize>, scope: &[&str], room: usize) -> String {
