@@ -19,7 +19,8 @@ Run every command from the repo root; sessions belong to the repo.
   - None of them: the session.
 - `mrg show --session ID` prints the session as JSON; `--only waiting` keeps the threads waiting on you. A thread's `location` is where its anchor points, e.g. `src/a.rs:3-5 @ 1a2b3c4`.
 - `mrg delete --session ID THREAD...` deletes threads.
-- `{baseDir}/scripts/review-tab ID` opens the session in a review tab and reports back here when the human quits; outside herdr/tmux/rex it prints a command to relay to the human.
+- `mrg wait --session ID` blocks until threads wait on you or the review tab closes.
+- `{baseDir}/scripts/review-tab ID` opens the session in a review tab and returns once it is open; outside herdr/tmux/rex it prints a command to relay to the human, and the tab is open once they say so.
 
 Ask once if the scope is missing.
 A range over 5 commits: split it along feature boundaries into consecutive sub-ranges of at most 5 commits, one session each, and run the workflow per session, one at a time.
@@ -48,12 +49,10 @@ Write for the human in the session only; after each `review-tab`, reply here in 
    - Lines anchors: the block-level explanations and brief summaries from step 2.
    - File anchors: only context not already covered by the session or lines comments.
 
-4. Follow-up, once the human is back (a `waiting on agent` notice, pasted threads, or done):
-   - `mrg show --only waiting`; nothing waiting ends the review.
-   - For each thread, answer or fix, then reply in it with `reply_to`.
+4. Follow-up: once the tab is open, loop on `mrg wait --session ID`, with the longest timeout your shell allows; rerun it when cut off.
+   - Threads printed: for each, answer or fix, then reply in it with `reply_to`; then `mrg wait` again.
    - After fixing, `delete` your notes (threads with no `user` message) that the fix made wrong.
-   - Read the new delta with `mrg diff BASE..END`. BASE is the `base` sha of `mrg show`; a relative base like `HEAD~2` moves with fix commits.
-   - Post replies and comments on the delta, then `review-tab` the same ID.
+   - Tab closed: without fix commits, the review ends. With them, read the new delta with `mrg diff BASE..END` (BASE is the `base` sha of `mrg show`; a relative base like `HEAD~2` moves with fix commits), post comments on it, and `review-tab` the same ID.
 
 ## Gotchas
-- A rewritten range (amend, rebase) → `mrg resume`, `comment` and `show` fail, and the review tab reports nothing; `mrg new` a new session. Fix with new commits to keep the session. A request opened from the mrg picker follows a force-push instead, dropping threads on the commits it rewrote.
+- A rewritten range (amend, rebase) → `mrg resume`, `comment` and `show` fail; `mrg new` a new session. Fix with new commits to keep the session. A request opened from the mrg picker follows a force-push instead, dropping threads on the commits it rewrote.

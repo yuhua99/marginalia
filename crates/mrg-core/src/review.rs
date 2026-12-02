@@ -1,12 +1,16 @@
 use anyhow::Result;
 
-use crate::doc::{Doc, Scope};
+use std::collections::HashMap;
+
+use crate::doc::{Doc, Row, Scope};
 use crate::repo::{Commit, Repo};
 use crate::session::{self, Anchor, Session, Source, Thread};
 use crate::store::Store;
 
 pub struct Review {
     session: Session,
+    replied: Vec<String>,
+    moves: Option<Vec<usize>>,
     pub repo: Repo,
     pub store: Store,
     pub doc: Doc,
@@ -65,6 +69,8 @@ impl Review {
         let (doc, span) = load(&mut repo, &session, &views, Shown::All)?;
         Ok(Review {
             session,
+            replied: Vec::new(),
+            moves: None,
             repo,
             store,
             doc,
@@ -106,34 +112,117 @@ impl Review {
             .map(|v| Ok((parent(&self.repo, v)?, rev(v), commit(v))))
             .collect::<Result<Vec<_>>>()?;
         let anchor = session::attribute(&mut self.repo, anchor, &views)?;
-        if let Err(e) = self.session.comment(anchor, "user", body, &mut self.repo) {
-            return Ok(Err(e));
+        self.update(|s, repo| Ok(s.comment(anchor, "user", body, repo)))
+    }
+
+    pub fn reply(&mut self, id: &str, body: String) -> Result<Result<()>> {
+        self.update(|s, _| Ok(s.reply(id, "user", body)))
+    }
+
+    pub fn edit(&mut self, id: &str, body: String) -> Result<Result<()>> {
+        self.update(|s, _| Ok(s.edit(id, body)))
+    }
+
+    pub fn delete(&mut self, id: &str) -> Result<()> {
+        self.update(|s, _| {
+            s.delete(id);
+            Ok(())
+        })
+    }
+
+    pub fn reload(&mut self) -> Result<()> {
+        let fresh = self.store.load(&self.session.id)?;
+        self.refresh(fresh)
+    }
+
+    pub fn take_replied(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.replied)
+    }
+
+    pub fn take_moves(&mut self) -> Option<Vec<usize>> {
+        self.moves.take()
+    }
+
+    fn update<T>(&mut self, f: impl FnOnce(&mut Session, &mut Repo) -> Result<T>) -> Result<T> {
+        if !self.store.exists(&self.session.id) {
+            self.store.save(&self.session)?;
         }
-        self.threads_changed().map(Ok)
+        let (fresh, out) = self
+            .store
+            .update(&self.session.id, |s| f(s, &mut self.repo))?;
+        self.refresh(fresh)?;
+        Ok(out)
     }
 
-    pub fn reply(&mut self, idx: usize, body: String) -> Result<Result<()>> {
-        let id = self.session.threads[idx].id.clone();
-        if let Err(e) = self.session.reply(&id, "user", body) {
-            return Ok(Err(e));
+    fn refresh(&mut self, fresh: Session) -> Result<()> {
+        for t in &fresh.threads {
+            let seen = self
+                .session
+                .threads
+                .iter()
+                .find(|o| o.id == t.id)
+                .map_or(0, |o| o.messages.len());
+            if t.messages.iter().skip(seen).any(|m| m.from != "user")
+                && !self.replied.contains(&t.id)
+            {
+                self.replied.push(t.id.clone());
+            }
         }
-        self.threads_changed().map(Ok)
+        let old = row_keys(&self.doc, &self.session);
+        self.session = fresh;
+        set_threads(&mut self.repo, &self.session, &self.span, &mut self.doc)?;
+        let map = moves(&old, &row_keys(&self.doc, &self.session));
+        self.moves = Some(match self.moves.take() {
+            Some(prev) => prev
+                .iter()
+                .map(|&r| map.get(r).copied().unwrap_or(r))
+                .collect(),
+            None => map,
+        });
+        Ok(())
     }
+}
 
-    pub fn edit(&mut self, idx: usize, body: String) -> Result<()> {
-        self.session.edit(idx, body);
-        self.threads_changed()
-    }
+type RowKey = (Option<String>, usize);
 
-    pub fn delete(&mut self, idx: usize) -> Result<()> {
-        self.session.delete(idx);
-        self.threads_changed()
-    }
+fn row_keys(doc: &Doc, session: &Session) -> Vec<RowKey> {
+    let mut lines = 0;
+    doc.window(0, doc.len())
+        .iter()
+        .map(|r| match r {
+            Row::Thread { idx } => (Some(session.threads[*idx].id.clone()), lines),
+            _ => {
+                lines += 1;
+                (None, lines - 1)
+            }
+        })
+        .collect()
+}
 
-    fn threads_changed(&mut self) -> Result<()> {
-        self.store.save(&self.session)?;
-        set_threads(&mut self.repo, &self.session, &self.span, &mut self.doc)
+fn moves(old: &[RowKey], new: &[RowKey]) -> Vec<usize> {
+    let mut threads = HashMap::new();
+    let mut lines = Vec::new();
+    for (i, (id, _)) in new.iter().enumerate() {
+        match id {
+            Some(id) => {
+                threads.insert(id.as_str(), i);
+            }
+            None => lines.push(i),
+        }
     }
+    old.iter()
+        .enumerate()
+        .map(|(i, (id, n))| {
+            match id {
+                Some(id) => threads
+                    .get(id.as_str())
+                    .copied()
+                    .or_else(|| lines.get(n.saturating_sub(1)).copied()),
+                None => lines.get(*n).copied(),
+            }
+            .unwrap_or(i)
+        })
+        .collect()
 }
 
 struct Span {
@@ -215,6 +304,32 @@ fn commit(view: &View) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moves_follow_threads_and_lines() {
+        let key = |id: Option<&str>, n| (id.map(String::from), n);
+        let old = [
+            key(None, 0),
+            key(Some("t1"), 1),
+            key(Some("t2"), 1),
+            key(None, 1),
+        ];
+        let new = [
+            key(None, 0),
+            key(Some("t3"), 1),
+            key(Some("t2"), 1),
+            key(None, 1),
+        ];
+        assert_eq!(moves(&old, &new), [0, 0, 2, 3]);
+        let new = [
+            key(None, 0),
+            key(Some("t0"), 1),
+            key(Some("t1"), 1),
+            key(Some("t2"), 1),
+            key(None, 1),
+        ];
+        assert_eq!(moves(&old, &new), [0, 2, 3, 4]);
+    }
 
     #[test]
     fn every_view_is_all() {

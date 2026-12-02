@@ -67,6 +67,16 @@ impl Scroll {
         self.cursor = self.cursor.min(len.saturating_sub(1));
     }
 
+    pub fn remap(&mut self, map: impl Fn(usize) -> usize) {
+        self.cursor = map(self.cursor);
+        let top = map(self.top);
+        if top != self.top {
+            (self.top, self.off) = (top, 0);
+        }
+        self.wheeled = self.wheeled.map(&map);
+        self.last = self.last.map(&map);
+    }
+
     pub fn go(&mut self, row: usize) {
         self.cursor = row;
         self.wheeled = None;

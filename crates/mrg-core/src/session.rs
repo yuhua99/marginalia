@@ -293,15 +293,23 @@ impl Session {
         Ok(())
     }
 
-    pub fn edit(&mut self, idx: usize, body: String) {
-        self.threads[idx]
+    pub fn edit(&mut self, id: &str, body: String) -> Result<()> {
+        let Some(t) = self.threads.iter_mut().find(|t| t.id == id) else {
+            bail!("no thread {id}");
+        };
+        let m = t
             .messages
             .last_mut()
-            .expect("a message")
-            .body = body;
+            .filter(|m| m.from == USER)
+            .context("the agent has replied")?;
+        m.body = body;
+        Ok(())
     }
 
-    pub fn delete(&mut self, idx: usize) {
+    pub fn delete(&mut self, id: &str) {
+        let Some(idx) = self.threads.iter().position(|t| t.id == id) else {
+            return;
+        };
         let t = &mut self.threads[idx];
         if t.messages.len() > 1 {
             t.messages.pop();

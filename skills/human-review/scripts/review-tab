@@ -30,17 +30,18 @@ s.sendall((json.dumps(req) + "\n").encode())
 s.recv(65536)
 EOF
 }
-herdr_send() { herdr agent prompt "$1" "$2" >/dev/null 2>&1 || herdr pane send-text "$1" "$2" >/dev/null; }
 
 tmux_active() { [ -n "${TMUX:-}" ]; }
 tmux_pane() { echo "${TMUX_PANE:?TMUX_PANE unset}"; }
 tmux_open() { tmux new-window -a -d -n "$2" -c "$PWD" "$1; tmux select-window -t $3"; }
-tmux_send() { tmux send-keys -t "$1" -l "$2"; tmux send-keys -t "$1" Enter; }
 
-rex_active() { [ -n "${REX_SESSION:-}" ]; }
-rex_pane() { echo "${REX_BLOCK:?REX_BLOCK unset}"; }
-rex_open() { rex window new -s "$REX_SESSION" "$2" -c "$PWD" -- bash -c "$1; rex block focus -s $REX_SESSION $3" >/dev/null; }
-rex_send() { rex send -s "$REX_SESSION" -b "$1" "$2"; rex send-key -s "$REX_SESSION" -b "$1" enter; }
+rex_active() { [ -n "${REX_BLOCK:-}" ]; }
+rex_pane() { echo "$REX_BLOCK"; }
+rex_open() {
+    local s
+    s="$(rex block inspect "$REX_BLOCK" --json | jq -er .session_id)"
+    rex window new -s "$s" "$2" -c "$PWD" -- bash -c "$1; rex block focus -s $s $3" >/dev/null
+}
 
 mux=
 for m in "${MUXES[@]}"; do
@@ -51,28 +52,21 @@ done
 
 mux_open() { "${mux}_open" "$1 || { echo 'mrg failed; Enter closes'; read -r _; }" "review-$2" "$3"; }
 
-notify() {
-    local waiting
-    if ! read -r waiting < <(mrg list | jq -r --arg id "$MRG_SESSION" '.[] | select(.id == $id) | .waiting_on_agent'); then
-        "${mux}_send" "$1" "mrg $MRG_SESSION: quit, but reading its state failed; run mrg show"
-        return
-    fi
-    if [ "$waiting" -gt 0 ]; then
-        "${mux}_send" "$1" "mrg $MRG_SESSION: $waiting threads waiting on agent"
-    fi
-}
+opened() { mrg list | jq -e --arg id "$1" '.[] | select(.id == $id) | .open' >/dev/null; }
 
 case "${1:-}" in
-    --notify) notify "$2" ;;
     "" | -*) die "usage: review-tab SESSION" ;;
     *)
         mrg show --session "$1" >/dev/null
         if [ -z "$mux" ]; then
-            printf 'Not in %s. Ask the human to run this in another terminal:\n  cd %q && mrg resume --session %q\nand to come back when done, pasting the threads if saved to the clipboard on quit.\n' "${MUXES[*]}" "$PWD" "$1"
+            printf 'Not in %s. Ask the human to run this in another terminal:\n  cd %q && mrg resume --session %q\nand to tell you once it is open.\n' "${MUXES[*]}" "$PWD" "$1"
             exit 0
         fi
-        agent_pane="$("${mux}_pane")"
-        hook="$(printf '%q --notify %q' "$(realpath "$0")" "$agent_pane")"
-        mux_open "$(printf 'mrg resume --session %q --on-quit %q' "$1" "$hook")" "$1" "$agent_pane"
+        mux_open "$(printf 'mrg resume --session %q' "$1")" "$1" "$("${mux}_pane")"
+        for _ in $(seq 50); do
+            opened "$1" && exit 0
+            sleep 0.2
+        done
+        die "the review tab did not open session $1"
         ;;
 esac

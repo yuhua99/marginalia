@@ -91,6 +91,15 @@ impl DiffView {
         self.draft = Some((row, input));
     }
 
+    pub fn moved(&mut self, moves: &[usize]) {
+        let map = |row: usize| moves.get(row).copied().unwrap_or(row);
+        self.scroll.remap(map);
+        self.mark = self.mark.map(map);
+        if let Some((row, _)) = &mut self.draft {
+            *row = map(*row);
+        }
+    }
+
     pub fn search_title(&mut self, ctx: &Ctx) -> String {
         self.search.search_title(
             &ctx.review.doc,
@@ -247,7 +256,8 @@ impl DiffView {
             "cancel" => self.search = Query::default(),
             "comment" => {
                 if let Some(idx) = self.thread_at_cursor(ctx) {
-                    self.start(cursor, Input::reply(idx));
+                    let id = ctx.review.session().threads[idx].id.clone();
+                    self.start(cursor, Input::reply(id));
                 } else {
                     let selection = self.selection();
                     let anchor = ctx.review.doc.anchor_at(selection.clone());
@@ -261,22 +271,23 @@ impl DiffView {
                 }
             }
             "edit" | "delete" => {
-                if let Some(idx) = self.thread_at_cursor(ctx)
-                    && ctx.review.session().threads[idx].waiting_on_agent()
-                {
+                if let Some(idx) = self.thread_at_cursor(ctx) {
+                    let t = &ctx.review.session().threads[idx];
                     if action == "edit" {
-                        self.start(cursor, Input::edit(idx, ctx.review.session()));
+                        if t.waiting_on_agent() {
+                            self.start(cursor, Input::edit(idx, ctx.review.session()));
+                        }
                     } else {
-                        let t = &ctx.review.session().threads[idx];
                         let question = if t.messages.len() == 1 {
                             format!("delete thread {}?", t.id)
                         } else {
-                            "delete your last message?".to_string()
+                            "delete the last message?".to_string()
                         };
+                        let id = t.id.clone();
                         return Ok(Outcome::Push(Box::new(
                             Confirm::new("Delete", question, "y delete  n/Esc cancel")
                                 .on('y', move |ctx: &mut Ctx| {
-                                    ctx.review.delete(idx)?;
+                                    ctx.review.delete(&id)?;
                                     Ok(Outcome::Close)
                                 })
                                 .on('n', |_| Ok(Outcome::Close)),
@@ -303,12 +314,16 @@ impl DiffView {
         let doc = &ctx.review.doc;
         self.scroll.clamp(doc.len());
         let selection = self.selection();
-        let editing = self.draft.as_ref().and_then(|(_, input)| input.editing());
+        let editing = self
+            .draft
+            .as_ref()
+            .and_then(|(_, input)| input.editing())
+            .map(str::to_string);
         let (search, cursor) = (&self.search.text, self.scroll.cursor());
         let marked = |i: usize, hover: bool, thread: Option<&Place>| {
             let mark = Mark::new(ctx.look.theme, selection.contains(&i), hover);
             let hit = query::hit_style(ctx.look.theme, i == cursor);
-            let threads = (editing, thread);
+            let threads = (editing.as_deref(), thread);
             draw_row(ctx, doc, i, area.width, mark, threads, (search, hit))
         };
         let draft_at = self.draft.as_ref().map(|(row, _)| *row);
@@ -446,7 +461,7 @@ pub fn draw_row(
     i: usize,
     width: u16,
     mark: Mark,
-    (editing, thread): (Option<usize>, Option<&Place>),
+    (editing, thread): (Option<&str>, Option<&Place>),
     search: (&str, Style),
 ) -> Drawn {
     let theme = ctx.look.theme;
@@ -509,7 +524,8 @@ pub fn draw_row(
                     ctx,
                     *idx,
                     !doc.at_top(i),
-                    editing == Some(*idx),
+                    editing == Some(ctx.review.session().threads[*idx].id.as_str())
+                        && ctx.review.session().threads[*idx].waiting_on_agent(),
                     width as usize,
                     mark,
                     search,

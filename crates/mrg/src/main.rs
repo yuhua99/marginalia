@@ -9,7 +9,7 @@ use mrg_core::{doc, highlight, repo, review, session, store};
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
-use std::process::Command;
+use std::time::Duration;
 
 use ratatui::crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
@@ -60,9 +60,11 @@ enum Cmd {
     Resume {
         #[arg(short, long)]
         session: String,
-        /// Shell command run on quitting this time, with $MRG_SESSION set; not saved
-        #[arg(long)]
-        on_quit: Option<String>,
+    },
+    /// Block until threads wait on the agent, then print them as `show --only waiting` does, or until no TUI has the session open
+    Wait {
+        #[arg(short, long)]
+        session: String,
     },
     /// Delete threads
     Delete {
@@ -91,7 +93,7 @@ fn main() -> Result<()> {
     match cli.cmd {
         None => {
             need_terminal()?;
-            tui(store, repo, None, None)
+            tui(store, repo, None)
         }
         Some(Cmd::New { range, name }) => {
             let (base, end) = repo.resolve(&range)?;
@@ -109,8 +111,6 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some(Cmd::Comment { session, file }) => {
-            let mut session = store.load(&session)?;
-            session.follow(&mut repo)?;
             let mut text = String::new();
             if file.as_os_str() == "-" {
                 std::io::stdin()
@@ -122,8 +122,10 @@ fn main() -> Result<()> {
             }
             let comments: Vec<NewComment> =
                 serde_json::from_str(&text).context("parse comments")?;
-            let touched = session.apply(comments, &mut repo)?;
-            store.save(&session)?;
+            let (session, touched) = store.update(&session, |s| {
+                s.follow(&mut repo)?;
+                s.apply(comments, &mut repo)
+            })?;
             for i in touched {
                 let t = &session.threads[i];
                 let location = session.location(&t.anchor);
@@ -134,21 +136,34 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Some(Cmd::Resume { session, on_quit }) => {
+        Some(Cmd::Resume { session }) => {
             need_terminal()?;
             let session = forge::resume(&mut repo, &store, &session, true)?;
-            tui(store, repo, Some(session), on_quit)
+            tui(store, repo, Some(session))
+        }
+        Some(Cmd::Wait { session: id }) => {
+            let watch = store.watch(&id)?;
+            loop {
+                let open = store.is_open(&id)?;
+                let mut session = store.load(&id)?;
+                session.threads.retain(|t| t.waiting_on_agent());
+                if !session.threads.is_empty() {
+                    println!("{}", serde_json::to_string_pretty(&session.view()?)?);
+                    return Ok(());
+                }
+                if !open {
+                    println!("the review tab is closed and no thread waits on you");
+                    return Ok(());
+                }
+                watch.wait(Duration::from_secs(1));
+            }
         }
         Some(Cmd::Delete { session, threads }) => {
-            let mut session = store.load(&session)?;
-            session.delete_threads(&threads)?;
-            store.save(&session)
+            store.update(&session, |s| s.delete_threads(&threads))?;
+            Ok(())
         }
         Some(Cmd::Show { session, only }) => {
-            let mut session = store.load(&session)?;
-            if session.follow(&mut repo)? {
-                store.save(&session)?;
-            }
+            let (mut session, _) = store.update(&session, |s| s.follow(&mut repo))?;
             if only.is_some() {
                 session.threads.retain(|t| t.waiting_on_agent());
             }
@@ -160,15 +175,16 @@ fn main() -> Result<()> {
                 .list()?
                 .into_iter()
                 .map(|(s, updated)| {
-                    serde_json::json!({
+                    Ok(serde_json::json!({
                         "id": s.id,
                         "name": s.name,
                         "range": s.range,
                         "updated": updated,
                         "waiting_on_agent": s.waiting_on_agent_count(),
-                    })
+                        "open": store.is_open(&s.id)?,
+                    }))
                 })
-                .collect();
+                .collect::<Result<_>>()?;
             println!("{}", serde_json::to_string_pretty(&list)?);
             Ok(())
         }
@@ -194,12 +210,7 @@ fn copy(md: &str) -> Result<()> {
     Ok(())
 }
 
-fn tui(
-    mut store: Store,
-    mut repo: Repo,
-    mut session: Option<Session>,
-    mut on_quit: Option<String>,
-) -> Result<()> {
+fn tui(mut store: Store, mut repo: Repo, mut session: Option<Session>) -> Result<()> {
     let settings = settings::Settings::load()?;
     keymap::init(&settings.keys)?;
     let mut look = app::Look {
@@ -241,7 +252,6 @@ fn tui(
                 }
             };
             let mut ctx = app::Ctx::new(session, repo, store, look)?;
-            ctx.on_quit = on_quit.take();
             app::run(terminal, &mut ctx)?;
             Ok(Some(ctx))
         });
@@ -259,18 +269,6 @@ fn tui(
             && let Some(md) = s.markdown(&ctx.review.doc.thread_order())
         {
             copy(&md)?;
-        }
-        if let Some(cmd) = &ctx.on_quit {
-            #[expect(clippy::disallowed_methods, reason = "the on-quit hook")]
-            let status = Command::new("sh")
-                .arg("-c")
-                .arg(cmd)
-                .env("MRG_SESSION", &s.id)
-                .status()
-                .context("run on-quit hook")?;
-            if !status.success() {
-                bail!("on-quit hook failed: {status}");
-            }
         }
         if !ctx.back {
             return Ok(());

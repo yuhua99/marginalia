@@ -24,8 +24,8 @@ pub struct Input {
 
 enum Target {
     Comment(Anchor),
-    Reply(usize),
-    Edit(usize),
+    Reply(String),
+    Edit(String),
 }
 
 impl Input {
@@ -34,17 +34,14 @@ impl Input {
         Input::new(Target::Comment(anchor), Some(header), "")
     }
 
-    pub fn reply(idx: usize) -> Input {
-        Input::new(Target::Reply(idx), None, "")
+    pub fn reply(id: String) -> Input {
+        Input::new(Target::Reply(id), None, "")
     }
 
     pub fn edit(idx: usize, session: &Session) -> Input {
-        let body = &session.threads[idx]
-            .messages
-            .last()
-            .expect("a message")
-            .body;
-        Input::new(Target::Edit(idx), None, body)
+        let t = &session.threads[idx];
+        let body = &t.messages.last().expect("a message").body;
+        Input::new(Target::Edit(t.id.clone()), None, body)
     }
 
     fn new(target: Target, header: Option<String>, body: &str) -> Input {
@@ -62,9 +59,9 @@ impl Input {
         }
     }
 
-    pub fn editing(&self) -> Option<usize> {
-        match self.target {
-            Target::Edit(idx) => Some(idx),
+    pub fn editing(&self) -> Option<&str> {
+        match &self.target {
+            Target::Edit(id) => Some(id),
             _ => None,
         }
     }
@@ -93,8 +90,8 @@ impl Component for Input {
                 }
                 let sent = match &self.target {
                     Target::Comment(anchor) => ctx.review.comment(anchor.clone(), body)?,
-                    Target::Reply(idx) => ctx.review.reply(*idx, body)?,
-                    Target::Edit(idx) => ctx.review.edit(*idx, body).map(Ok)?,
+                    Target::Reply(id) => ctx.review.reply(id, body)?,
+                    Target::Edit(id) => ctx.review.edit(id, body)?,
                 };
                 if let Err(e) = sent {
                     self.error = Some(format!("{e:#}"));

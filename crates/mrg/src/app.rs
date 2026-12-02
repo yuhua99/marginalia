@@ -1,17 +1,18 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ratatui::crossterm::event::{self, Event, KeyEvent, KeyEventKind, MouseButton, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Block, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
+use unicode_width::UnicodeWidthStr;
 
 use crate::highlight::Highlighter;
 use crate::repo::Repo;
 use crate::review;
 use crate::session::Session;
-use crate::store::Store;
+use crate::store::{Open, Store, Watch};
 use crate::theme::Theme;
 use crate::ui;
 use crate::ui::file_view::Files;
@@ -21,11 +22,17 @@ pub struct Ctx {
     pub review: review::Review,
     pub copy: bool,
     pub back: bool,
-    pub on_quit: Option<String>,
     pub highlighter: Highlighter,
     pub look: Look,
     pub files: Files,
+    watch: Watch,
+    _open: Option<Open>,
+    stale: bool,
+    toast: Vec<String>,
+    toast_at: Instant,
 }
+
+const TOAST: Duration = Duration::from_secs(3);
 
 pub struct Look {
     pub theme: &'static Theme,
@@ -46,6 +53,8 @@ impl AsMut<Look> for Ctx {
 
 impl Ctx {
     pub fn new(session: Session, repo: Repo, store: Store, look: Look) -> Result<Ctx> {
+        let watch = store.watch(&session.id)?;
+        let open = store.hold_open(&session.id)?;
         let mut review = review::Review::new(session, repo, store)?;
         let end = review.session().end.clone();
         let files = Files::new(review.repo.files(&end)?);
@@ -54,11 +63,47 @@ impl Ctx {
             review,
             copy: false,
             back: false,
-            on_quit: None,
             highlighter,
             look,
             files,
+            watch,
+            _open: open,
+            stale: false,
+            toast: Vec::new(),
+            toast_at: Instant::now(),
         })
+    }
+
+    fn notify(&mut self, tip: &str) {
+        let mut news: Vec<String> = self
+            .review
+            .take_replied()
+            .into_iter()
+            .map(|id| format!("{id} agent replied"))
+            .collect();
+        if self.review.session().tip != tip {
+            news.push("range changed: reopen the session to see it".to_string());
+        }
+        if news.is_empty() {
+            return;
+        }
+        if self.toast_at.elapsed() >= TOAST {
+            self.toast.clear();
+        }
+        for n in news {
+            if !self.toast.contains(&n) {
+                self.toast.push(n);
+            }
+        }
+        self.toast_at = Instant::now();
+    }
+
+    fn toast_due(&mut self) -> bool {
+        let due = !self.toast.is_empty() && self.toast_at.elapsed() >= TOAST;
+        if due {
+            self.toast.clear();
+        }
+        due
     }
 }
 
@@ -91,6 +136,7 @@ pub trait Component<C = Ctx> {
     fn hints(&self) -> Option<&str> {
         None
     }
+    fn moved(&mut self, _moves: &[usize]) {}
 }
 
 pub struct Layers<C> {
@@ -132,6 +178,12 @@ impl<C: AsRef<Look>> Layers<C> {
             layer.render(f, body, ctx, pointer);
         }
         foot
+    }
+
+    pub fn moved(&mut self, moves: &[usize]) {
+        for layer in &mut self.layers {
+            layer.moved(moves);
+        }
     }
 
     pub fn wait(
@@ -219,21 +271,57 @@ impl<C: AsRef<Look>> Layers<C> {
 pub fn run(terminal: &mut DefaultTerminal, ctx: &mut Ctx) -> Result<()> {
     let mut layers = Layers::new(Review::new());
     loop {
+        if std::mem::take(&mut ctx.stale) {
+            let tip = ctx.review.session().tip.clone();
+            ctx.review.reload()?;
+            ctx.notify(&tip);
+        }
+        if let Some(moves) = ctx.review.take_moves() {
+            layers.moved(&moves);
+        }
         ctx.highlighter.receive();
         terminal.draw(|f| {
             layers.render(f, ctx);
+            toast(f, ctx);
         })?;
         ctx.highlighter.flush(&mut ctx.review.repo);
         let quit = layers.wait(ctx, |ctx| {
-            while ctx.highlighter.busy() && !event::poll(Duration::from_millis(30))? {
-                if ctx.highlighter.receive() {
+            loop {
+                ctx.stale |= ctx.watch.changed();
+                if ctx.highlighter.receive() | ctx.stale | ctx.toast_due() {
                     return Ok(None);
                 }
+                let tick = if ctx.highlighter.busy() { 30 } else { 200 };
+                if event::poll(Duration::from_millis(tick))? {
+                    return Ok(Some(event::read()?));
+                }
             }
-            Ok(Some(event::read()?))
         })?;
         if quit {
             return Ok(());
         }
     }
+}
+
+fn toast(f: &mut Frame, ctx: &Ctx) {
+    if ctx.toast.is_empty() {
+        return;
+    }
+    let area = f.area();
+    let width = ctx.toast.iter().map(|t| t.width()).max().unwrap_or(0) as u16 + 4;
+    let height = (ctx.toast.len() as u16 + 2).min(area.height);
+    let rect = Rect {
+        x: area.right().saturating_sub(width + 1),
+        y: area.bottom().saturating_sub(height + 1),
+        width: width.min(area.width),
+        height,
+    };
+    let theme = ctx.look.theme;
+    ui::clear(f, rect, theme);
+    let lines: Vec<String> = ctx.toast.iter().map(|t| format!(" {t}")).collect();
+    f.render_widget(
+        Paragraph::new(lines.join("\n"))
+            .block(Block::bordered().border_style(Style::new().fg(theme.accent))),
+        rect,
+    );
 }

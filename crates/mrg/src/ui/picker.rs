@@ -769,13 +769,11 @@ impl Component<Pick> for Rename {
         match key.code {
             KeyCode::Enter => {
                 let name = text.lines().join("\n");
-                // Reloaded so changes saved since the list was read are kept.
-                let mut session = ctx.store.load(&self.id)?;
-                if let Err(e) = session.set_name(&name) {
+                let (session, named) = ctx.store.update(&self.id, |s| Ok(s.set_name(&name)))?;
+                if let Err(e) = named {
                     ctx.error = Some(format!("{e:#}"));
                     return Ok(Outcome::Consumed);
                 }
-                ctx.store.save(&session)?;
                 if let Some(row) = ctx.sessions.iter_mut().find(|(s, _)| s.id == self.id) {
                     row.0 = session;
                 }

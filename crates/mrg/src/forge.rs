@@ -168,10 +168,7 @@ fn refresh(repo: &mut Repo, session: &mut Session, prompt: bool) -> Result<bool>
 }
 
 pub fn resume(repo: &mut Repo, store: &Store, id: &str, prompt: bool) -> Result<Session> {
-    let mut session = store.load(id)?;
-    if refresh(repo, &mut session, prompt)? {
-        store.save(&session)?;
-    }
+    let (session, _) = store.update(id, |s| refresh(repo, s, prompt))?;
     Ok(session)
 }
 

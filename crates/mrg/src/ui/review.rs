@@ -60,7 +60,7 @@ const HELP: &[help::Entry] = &[
     (&["collapse"], "collapse or expand the file"),
     (
         &["edit", "delete"],
-        "edit / delete your last unanswered message",
+        "edit your last unanswered message / delete the last message",
     ),
     (&["settings"], "settings: theme, wrap"),
     (&["help"], "this help"),
@@ -144,7 +144,7 @@ impl Panes<Ctx> for Review {
             "quit" | "back" => {
                 ctx.back = action == "back";
                 let order = ctx.review.doc.thread_order();
-                if ctx.on_quit.is_none() && ctx.review.session().markdown(&order).is_some() {
+                if ctx.review.session().markdown(&order).is_some() {
                     return Ok(Outcome::Push(Box::new(
                         Confirm::new(
                             "Quit",
@@ -317,6 +317,10 @@ impl Component for Review {
 
     fn hints(&self) -> Option<&str> {
         Some(&self.hints)
+    }
+
+    fn moved(&mut self, moves: &[usize]) {
+        self.diff.moved(moves);
     }
 }
 
